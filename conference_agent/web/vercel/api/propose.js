@@ -119,6 +119,26 @@ function pastDeadlines(value) {
   });
 }
 
+// Past editions: {start, end, location} entries that have ended (with a day's
+// slack for the submitter's time zone).
+const MAX_PAST_EDITIONS = 40;
+function pastEditions(value) {
+  if (!Array.isArray(value)) throw new InputError("past editions: expected a list.");
+  if (value.length > MAX_PAST_EDITIONS) throw new InputError("Too many past editions.");
+  const latest = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object") throw new InputError("past editions: malformed entry.");
+    const start = String(entry.start || "").trim();
+    const end = String(entry.end || "").trim();
+    if (!isDate(start)) throw new InputError("past editions: give a valid start date.");
+    if (end && !isDate(end)) throw new InputError("past editions: give a valid end date.");
+    if (end && end < start) throw new InputError("past editions: an end date is before its start date.");
+    if ((end || start) > latest) throw new InputError("past editions: an edition that has not ended goes in conference dates.");
+    const location = text("past edition location", entry.location || "", 300).replace(/\|/g, "/");
+    return { start, end: end || null, location: location || null };
+  });
+}
+
 function text(name, value, max = MAX_TEXT) {
   const s = String(value).trim();
   if (s.length > max) throw new InputError(`${name} is too long.`);
@@ -157,6 +177,9 @@ function cleanRecord(raw, schema, edit = false) {
       if (list.length) out[name] = list;
     } else if (f.kind === "past_deadlines") {
       const list = pastDeadlines(value);
+      if (list.length) out[name] = list;
+    } else if (f.kind === "past_editions") {
+      const list = pastEditions(value);
       if (list.length) out[name] = list;
     } else if (f.kind === "date") {
       const s = text(label, value);

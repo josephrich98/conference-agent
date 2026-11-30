@@ -160,6 +160,8 @@ for the design.
     Abstract / Paper guidelines columns instead of surveying (see the
     guidelines design decision), and `discover --registration` the upcoming
     registration dates (see the registration design decision).
+    `discover --history` researches earlier editions for the Past columns
+    (see the past-editions design decision).
     `discover --openreview [dry-run]` runs the OpenReview sync alone, and
     `--openreview-link ID VENUE` sets a series' link by hand
 - `conference_agent/web/` — FastAPI app + static single-page table (`search.py` boolean-query
@@ -413,6 +415,35 @@ dependencies there rather than installing ad hoc.
   the form's "Past deadlines" rows (type / date, + button) submit it. The
   history columns are in the CSV / JSON export, and `/c/<id>/` pages list
   them as "Earlier editions".
+- **Past editions are a history column, backfilled by their own pass.**
+  `edition_history` (Text; not on the model) holds editions no longer in the
+  prior / upcoming slots, one `START | END | LOCATION` line each (END and
+  LOCATION may be blank), most recent first; starts within
+  `SAME_EDITION_DAYS` (60) are one edition, and the earlier-listed entry
+  wins. `_archive_deadlines` archives an edition with its deadlines (same
+  rule: started, and no slot within `NEW_EDITION_GAP_DAYS`).
+  `database.past_editions` / `past_locations` (mirrored by
+  `ConferenceSearch.pastEditions` / `pastLocations`, pinned by
+  `tests/test_edition_history.py`) derive the table's Past conference dates
+  (one range per line) and Past locations columns (right of Conference dates
+  and Location; history + prior + an upcoming edition that has ended), the
+  latter as `2022–2023: New Orleans, LA` lines, consecutive editions in the
+  same place combined and a run broken by an edition with no location. Neither
+  column sorts; `past_location:` is a substring search field over
+  `prior_location` + `edition_history`. `add` takes `past_editions` (a
+  repeated `--past-editions START [END] [LOCATION]` flag, `{start, end,
+  location}` objects in JSON, `;`-separated lines in a CSV cell, or the
+  exported `edition_history` column); an edition a slot holds is skipped and
+  one not yet ended is rejected. The form's "Past editions" rows submit it.
+  Because the history starts empty, `discover --history`
+  (`discover.research_history`, batches of `HISTORY_BATCH_SIZE`; run daily
+  by the cron job) researches the last `HISTORY_YEARS` (5) years of editions
+  for series due by `database.history_targets` (never researched, or
+  `HISTORY_RECHECK_DAYS` (365) ago; not retired; fewest known past editions
+  first; at most `HISTORY_MAX_PER_RUN` (15) per run). `record_history` stores
+  only ended editions no slot holds, adds their deadlines (none after the
+  meeting's start) to the per-kind deadline history, and stamps
+  `history_checked`.
 - **Registration is per-edition "Label: date" lines, researched by its own
   pass.** `prior_registration` / `upcoming_registration` stay single Text
   columns, but hold one line per item the meeting publishes, in the order
@@ -696,7 +727,8 @@ dependencies there rather than installing ad hoc.
   status line also offers "Did you mean ...?" (`suggestAcronym` in
   `search.js`, browser only): the query with any word within one or two edits
   of a stored acronym (and not itself a catalog word) replaced by it; clicking
-  it searches the corrected text. The box's ✕ clears it, and leaving the box
+  it searches the corrected text. The box's ✕ clears it (and restores the default sort,
+  `DEFAULT_SORT`), and leaving the box
   with new text searches (a phone keyboard's Done sends no Enter). Categorical
   column headers (category, subcategory, format, size, remote, archival, the
   four month columns) carry an Excel-style ■ checkbox value filter; clicking a cell (or
@@ -890,7 +922,9 @@ dependencies there rather than installing ad hoc.
   submissions, and after it runs `conference-agent discover --airports` for new or
   changed locations, `conference-agent discover --guidelines --model sonnet`
   for the submission guidelines that are due, and `conference-agent discover
-  --registration --model sonnet` for the registration dates that are due; if any step fails it emails the log tail via
+  --registration --model sonnet` for the registration dates that are due, and
+  `conference-agent discover --history --model sonnet` for the past editions
+  that are due; if any step fails it emails the log tail via
   `scripts/alert_failure.py`. It redeploys (via
   `scripts/deploy_static.sh`) only when the exported site data changed; the DB
   file itself changes every run from bookkeeping columns, so it is not the

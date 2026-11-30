@@ -85,6 +85,17 @@ conference-agent add --update \
   --past-deadlines abstract 2024-05-01 --past-deadlines abstract 2023-05-03
 ```
 
+Editions before the prior one go in `--past-editions START [END] [LOCATION]`
+(repeat the flag; `{"start", "end", "location"}` objects in JSON,
+`START | END | LOCATION` entries separated by `;` in a CSV cell). They are
+listed in the website's Past conference dates and Past locations columns:
+
+```bash
+conference-agent add --update \
+  --conference-name "Radiological Society of North America Annual Meeting" \
+  --past-editions 2024-12-01 2024-12-05 Chicago, IL
+```
+
 The `--registration` field holds the upcoming edition's registration dates, one
 `Label: date` item per published date (newline- or `;`-separated, any date
 spelling, stored as `YYYY-MM-DD`): `Opens`, `Early bird deadline`, `Final
@@ -212,6 +223,18 @@ conference-agent discover \
 ```
 
 `--registration all` re-researches every conference with a date ahead.
+
+To research earlier editions (the last 5 years' meeting dates, locations, and
+abstract / late abstract / paper / decision deadlines) for the Past columns
+(those never researched and those researched 365+ days ago; at most 15 per
+run, fewest known past editions first):
+
+```bash
+conference-agent discover \
+  --history
+```
+
+`--history all` re-researches every conference, with no cap.
 
 Using the Claude API rather than a Claude Code subscription:
 
@@ -343,6 +366,9 @@ Each run also:
   that are due (`conference-agent discover --registration`, using Sonnet):
   never researched, none or not in the line format 14+ days ago, or last
   researched 45+ days ago, at most 15 per run, soonest meeting first;
+- researches earlier editions for the Past columns (`conference-agent discover
+  --history`, using Sonnet): never researched or last researched 365+ days
+  ago, at most 15 per run, fewest known past editions first;
 - redeploys the static site (`scripts/deploy_static.sh`) if the data the site
   shows changed;
 - emails subscribers about changed conferences, and once when a subscribed

@@ -177,3 +177,17 @@ REGISTRATION_RETRY_DAYS = 14
 REGISTRATION_RECHECK_DAYS = 45
 REGISTRATION_BATCH_SIZE = 5
 REGISTRATION_MAX_PER_RUN = 15
+
+# --- Past-editions pass (``conference-agent discover --history``) ---
+#
+# The earlier editions of each series (meeting dates, location, and the
+# abstract / late abstract / paper / decision deadlines) are researched by
+# their own agent pass, run by the daily job, back HISTORY_YEARS years
+# (``database.history_targets``). A series never researched is due at once
+# and is re-researched every HISTORY_RECHECK_DAYS to fill gaps (an edition
+# that leaves the slots is archived without the agent). Series with the
+# fewest known past editions go first.
+HISTORY_YEARS = 5
+HISTORY_RECHECK_DAYS = 365
+HISTORY_BATCH_SIZE = 3
+HISTORY_MAX_PER_RUN = 15

@@ -342,6 +342,7 @@
     td a.map-link { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
     td a.map-link:hover { color: var(--accent); }
     table.results td[data-col="cost"] { min-width: 170px; }
+    table.results td[data-col="past_location"] { min-width: 200px; }
     table.results td[data-col="registration"] { min-width: 220px; }
     .registration .reg-label { color: var(--muted); }
     .registration .reg-notes { font-size: 12px; color: var(--muted); white-space: normal; margin-top: 2px; }
@@ -933,7 +934,11 @@
       { key: "registration", field: "registration", label: "Registration", sort: null },
       { key: "conference_month", field: "conference_month", label: "Conference month", sort: "conference_month", facet: monthFacet("conference_month") },
       { key: "upcoming_dates", field: "conference_dates", label: "Conference dates", sort: "upcoming_start_date" },
+      { key: "past_dates", label: "Past conference dates", sort: null,
+        note: "Dates of past editions, most recent first" },
       { key: "location", field: "location", label: "Location", sort: "upcoming_location" },
+      { key: "past_location", field: "past_location", label: "Past locations", sort: null,
+        note: "Where past editions were held, most recent first; consecutive years in the same place are combined" },
       { key: "airports", field: "airports", label: "Airports", sort: null },
       { key: "cost", field: "cost", label: "Cost", sort: null },
       { key: "cal", label: "Calendar", sort: null,
@@ -942,7 +947,9 @@
         note: "Get an email, with the updated calendar file, when this conference's deadlines or dates change" },
     ];
 
-    let state = { sort: "upcoming_start_date", order: "asc", rows: [], relevance: true };
+    // The default order (Conference dates ascending), restored by the search box's ✕.
+    const DEFAULT_SORT = { sort: "upcoming_start_date", order: "asc" };
+    let state = { ...DEFAULT_SORT, rows: [], relevance: true };
 
     // The full catalog snapshot, loaded once from the static JSON. All search,
     // sort, CSV export, and .ics generation run in the browser over this — there
@@ -1358,6 +1365,25 @@
     const mapLink = (href, text, title) =>
       `<a class="map-link" href="${attr(href)}" target="_blank" rel="noopener noreferrer" title="${attr(title)}">${text}</a>`;
 
+    // Past conference dates: every known past edition, one range per line,
+    // most recent first (ConferenceSearch.pastEditions).
+    function pastDatesCell(r) {
+      const eds = ConferenceSearch.pastEditions(r);
+      if (!eds.length) return '<span class="muted">—</span>';
+      return eds.map((e) => `<div class="nobreak">${dateSpan(dateRange(e.start, e.end), e.start)}</div>`).join("");
+    }
+
+    // Past locations: "2025–2026: Chicago" lines, most recent first, with
+    // consecutive editions in the same place combined (ConferenceSearch.pastLocations).
+    function pastLocationCell(r) {
+      const groups = ConferenceSearch.pastLocations(r);
+      if (!groups.length) return '<span class="muted">—</span>';
+      return groups.map((g) => {
+        const years = g.first === g.last ? `${g.first}` : `${g.first}–${g.last}`;
+        return `<div><span class="nobreak">${years}:</span> ${escapeHtml(g.location)}</div>`;
+      }).join("");
+    }
+
     function locationCell(r) {
       const html = editionText(r.upcoming_location, r.prior_location, r.stable_location);
       const place = r.upcoming_location || r.prior_location;
@@ -1677,7 +1703,9 @@
           <td data-col="registration">${registrationCell(r.upcoming_registration, r.prior_registration)}</td>
           <td data-col="conference_month" class="nobreak">${monthCell(r.conference_month, r.upcoming_start_date || r.prior_start_date)}</td>
           <td data-col="upcoming_dates">${rangeOrPrior(r.upcoming_start_date, r.upcoming_end_date, r.prior_start_date, r.prior_end_date)}</td>
+          <td data-col="past_dates">${pastDatesCell(r)}</td>
           <td data-col="location">${locationCell(r)}</td>
+          <td data-col="past_location">${pastLocationCell(r)}</td>
           <td data-col="airports">${airportsCell(r)}</td>
           <td data-col="cost">${costCell(r.upcoming_cost, r.prior_cost)}</td>
           <td data-col="cal" class="cal-cell">
@@ -2931,8 +2959,10 @@
     });
     $("query").addEventListener("input", syncQueryClear);
     $("query").addEventListener("change", () => { if ($("query").value !== state.lastQuery) newSearch(); });
+    // The ✕ also restores the default sort.
     $("query-clear").addEventListener("click", () => {
       $("query").value = "";
+      Object.assign(state, DEFAULT_SORT);
       newSearch();
       $("query").focus();
     });

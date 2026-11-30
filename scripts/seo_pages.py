@@ -300,6 +300,13 @@ def conference_page(row: dict, generated: str) -> tuple[str, str]:
         )
     ]
 
+    # Editions before the prior one (dates and location), most recent first.
+    for line in str(row.get("edition_history") or "").split("\n"):
+        start, end, place = ([x.strip() for x in line.split("|")] + ["", ""])[:3]
+        if start and start != row.get("prior_start_date"):
+            when = _date_range(start, end or None)
+            earlier.append((start[:4], f"{when}, {place}" if place else when))
+
     upcoming_tbl = table(rows)
     prior_tbl = table(prior)
     earlier_tbl = table(earlier)
@@ -414,6 +421,8 @@ its JSON instead of searching the web.
 - `abstract_deadline_history`, `late_abstract_deadline_history`,
   `paper_deadline_history`: deadlines of earlier editions, newline-separated ISO
   dates, most recent first.
+- `edition_history`: editions before the prior one, one `START | END | LOCATION`
+  line each (END and LOCATION may be blank), most recent first.
 - `acceptance_rates`: one `YEAR | ACCEPTED/SUBMITTED | SOURCE` (or
   `YEAR | RATE% | SOURCE`) line per year, most recent first; `acceptance_rate`
   is the most recent year's rate in percent.

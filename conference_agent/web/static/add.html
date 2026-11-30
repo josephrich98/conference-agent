@@ -96,7 +96,7 @@
     }
     .ext-row button { height: 28px; color: var(--muted); }
     button.ext-add { padding: 5px 10px; font-size: 13px; }
-    @media (max-width: 560px) { .ext-head { display: none; } .ext-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; } .ext-row select { grid-column: 1 / -1; } }
+    @media (max-width: 560px) { .ext-head { display: none; } .ext-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; } .ext-row select, .ext-row.ed input[type="text"] { grid-column: 1 / -1; } }
     .dupe { color: var(--err); font-size: 12px; margin: 3px 0 0; }
     .dupe a { color: inherit; }
     .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
@@ -200,6 +200,7 @@
       ["decision_due"],
       ["deadline_extensions"],
       ["past_deadlines"],
+      ["past_editions"],
       ["abstract_guidelines"],
       ["paper_guidelines"],
       ["conference_dates"],
@@ -253,6 +254,7 @@
       conference_dates: "Conference dates",
       deadline_extensions: "Deadline extension history",
       past_deadlines: "Past deadlines",
+      past_editions: "Past editions",
       abstract_guidelines: "Abstract guidelines",
       paper_guidelines: "Paper guidelines",
     };
@@ -287,6 +289,7 @@
       location: "Nearby airports are looked up from the location automatically.", registration: "One line for each published date: Opens, Early bird deadline, Final deadline, Refund deadline (any date format). Add a \"Notes:\" line only for what the dates cannot say.", cost: "One line for each published tier: Early bird, Regular, Late, Trainee, Virtual (the rate for an attending professional, member / non-member). Add a \"Notes:\" line only for what the tiers cannot say.",
       deadline_extensions: "Past extensions of this conference's deadlines, if any. Entries more than 5 years old are not kept.",
       past_deadlines: "Deadlines of earlier editions, if known (one date per line). They are listed, most recent first, in the Past deadline columns.",
+      past_editions: "Dates and locations of earlier editions, if known (one edition per line). They are listed in the Past conference dates and Past locations columns.",
       abstract_guidelines: "Abstract requirements: a paragraph, or one requirement per line starting with \"- \". Leave out deadlines; they have their own fields.",
       paper_guidelines: "Full-paper requirements, for proceedings venues only. Leave out deadlines.",
       notes: "Not displayed online (for internal use only).",
@@ -486,6 +489,73 @@
       };
     }
 
+    // Past editions: one line per edition (start date, end date, location);
+    // "+" adds a line. An edition must have ended (an upcoming one goes in
+    // Conference dates).
+    function pastEditionList(id) {
+      const lines = [];
+      const list = el("div");
+      const today = () => new Date().toLocaleDateString("en-CA");
+      const addLine = () => {
+        const start = el("input", { type: "date", "aria-label": "Start date", max: today(), id: lines.length ? undefined : id });
+        const end = el("input", { type: "date", "aria-label": "End date", max: today() });
+        const place = el("input", { type: "text", "aria-label": "Location", placeholder: "Location" });
+        start.addEventListener("input", () => { end.min = start.value; if (start.value && !end.value) end.value = start.value; });
+        const remove = el("button", { type: "button", "aria-label": "Remove this edition", title: "Remove", text: "×" });
+        const line = { start, end, place, node: el("div", { class: "ext-row ed" }, start, end, place, remove) };
+        remove.addEventListener("click", () => {
+          if (lines.length === 1) { start.value = end.value = place.value = ""; return; }
+          lines.splice(lines.indexOf(line), 1);
+          line.node.remove();
+          if (!start.id) return;
+          lines[0].start.id = id;  // keep the label pointing at the first line
+        });
+        lines.push(line);
+        list.append(line.node);
+        return line;
+      };
+      addLine();
+      const plus = el("button", { type: "button", class: "ext-add", text: "+ Add a past edition" });
+      plus.addEventListener("click", () => addLine().start.focus());
+      return {
+        node: el("div", {},
+          el("div", { class: "ext-head", "aria-hidden": "true" },
+            el("span", { text: "Start date" }), el("span", { text: "End date" }), el("span", { text: "Location" })),
+          list, plus),
+        input: lines[0].start,
+        read: () => lines.filter((l) => l.start.value).map((l) => ({
+          start: l.start.value, end: l.end.value || null, location: l.place.value.trim() || null,
+        })),
+        write: (entries) => {
+          while (lines.length > 1) lines.pop().node.remove();
+          lines[0].start.id = id;
+          lines[0].start.value = lines[0].end.value = lines[0].place.value = "";
+          (entries || []).forEach((x, i) => {
+            const l = i ? addLine() : lines[0];
+            l.start.value = x.start;
+            l.end.value = x.end || "";
+            l.place.value = x.location || "";
+          });
+        },
+        check: () => {
+          const out = [];
+          for (const l of lines) {
+            if (!l.start.value && (l.end.value || l.place.value.trim())) {
+              out.push("Past editions: give each edition's start date.");
+              l.start.classList.add("invalid");
+            } else if (l.start.value && (l.end.value || l.start.value) > today()) {
+              out.push("Past editions: an edition that has not ended goes in Conference dates.");
+              l.start.classList.add("invalid");
+            } else if (l.end.value && l.end.value < l.start.value) {
+              out.push("Past editions: an end date is before its start date.");
+              l.end.classList.add("invalid");
+            }
+          }
+          return [...new Set(out)];
+        },
+      };
+    }
+
     // Upcoming / Prior (/ Stable) radio buttons. Until one is clicked they
     // follow the dates: Prior when the entered meeting is already over.
     function editionRadios(name) {
@@ -531,6 +601,13 @@
         read = past.read;
         write = past.write;
         extensionChecks.push(past.check);
+      } else if (f.kind === "past_editions") {
+        const eds = pastEditionList(id);
+        wrap.append(eds.node);
+        input = eds.input;
+        read = eds.read;
+        write = eds.write;
+        extensionChecks.push(eds.check);
       } else if (f.name === "category" || f.name === "subcategory") {
         const picker = tagPicker(id, knownTags[f.name]);
         wrap.append(picker.node);
@@ -752,6 +829,17 @@
           if (upcoming && row[`prior_${type}_deadline`]) dates.push(row[`prior_${type}_deadline`]);
           return [...new Set(dates)].sort().reverse().map((date) => ({ type, date }));
         }),
+        // The stored editions, plus the prior edition when the form holds the
+        // upcoming one (otherwise it fills the dates and location).
+        past_editions: [
+          ...(upcoming && row.prior_start_date
+            ? [{ start: row.prior_start_date, end: row.prior_end_date || null, location: row.prior_location || null }]
+            : []),
+          ...String(row.edition_history || "").split("\n").map((line) => {
+            const [start = "", end = "", location = ""] = line.split("|").map((x) => x.trim());
+            return /^\d{4}-\d{2}-\d{2}$/.test(start) ? { start, end: end || null, location: location || null } : null;
+          }).filter(Boolean),
+        ],
       };
       for (const kind of ["abstract", "late_abstract", "paper"]) {
         values[`${kind}_time`] = row[`${kind}_time`];

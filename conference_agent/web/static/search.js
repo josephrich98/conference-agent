@@ -25,6 +25,7 @@ const TEXT_FIELDS = {
   subcategory: ["subcategory"],
   format: ["format"],
   location: ["upcoming_location", "prior_location"],
+  past_location: ["prior_location", "edition_history"],
   airports: ["airports"],
   size: ["size"],
   remote: ["remote_option"],
@@ -403,6 +404,68 @@ function pastDeadlines(row, kind, now = Date.now()) {
   const up = row[`upcoming_${kind}_deadline`];
   if (isPresent(up) && deadlinePassed(row, kind, up, now)) dates.push(String(up).slice(0, 10));
   return [...new Set(dates)].sort().reverse();
+}
+
+// Two editions whose start dates are closer than this are the same edition.
+// Mirrors ``SAME_EDITION_DAYS`` in conference_agent/database.py.
+const SAME_EDITION_DAYS = 60;
+const DAY_MS = 86400000;
+const isoDays = (iso) => Date.parse(`${iso}T00:00:00Z`) / DAY_MS;
+const cleanLocation = (v) => String(v || "").replace(/\|/g, "/").split(/\s+/).filter(Boolean).join(" ") || null;
+
+/**
+ * Every known past edition as {start, end, location} (ISO strings; end and
+ * location may be null), most recent first: the stored `edition_history`
+ * ("START | END | LOCATION" lines), the prior edition, and the upcoming one
+ * once it has ended. A slot wins over a history entry for the same edition.
+ * Mirrors ``database.past_editions``.
+ */
+function pastEditions(row, now = Date.now()) {
+  const today = localIso(now);
+  const entries = [];
+  for (const ed of ["upcoming", "prior"]) {
+    const start = row[`${ed}_start_date`];
+    if (!isPresent(start)) continue;
+    const end = isPresent(row[`${ed}_end_date`]) ? String(row[`${ed}_end_date`]).slice(0, 10) : null;
+    if (ed === "upcoming" && !((end || String(start).slice(0, 10)) < today)) continue;
+    entries.push({ start: String(start).slice(0, 10), end, location: cleanLocation(row[`${ed}_location`]) });
+  }
+  for (const line of String(row.edition_history || "").split(/[;\n]/)) {
+    const [start = "", end = "", location = ""] = line.split("|").map((x) => x.trim());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) continue;
+    entries.push({ start, end: /^\d{4}-\d{2}-\d{2}$/.test(end) ? end : null, location: cleanLocation(location) });
+  }
+  const merged = [];
+  for (const e of entries) {
+    const hit = merged.find((m) => Math.abs(isoDays(m.start) - isoDays(e.start)) < SAME_EDITION_DAYS);
+    if (hit) {
+      if (!hit.end && hit.start === e.start) hit.end = e.end;
+      if (!hit.location) hit.location = e.location;
+    } else {
+      merged.push({ ...e });
+    }
+  }
+  return merged.sort((a, b) => (a.start < b.start ? 1 : a.start > b.start ? -1 : 0));
+}
+
+/**
+ * The past editions' locations as {first, last, location} (years), newest
+ * first; consecutive editions in the same place (case and spacing ignored)
+ * are one entry, and an edition with no location ends a run. Mirrors
+ * ``database.past_locations``.
+ */
+function pastLocations(row, now = Date.now()) {
+  const groups = [];
+  let previous = null;
+  for (const e of pastEditions(row, now)) {
+    if (!e.location) { previous = null; continue; }
+    const key = e.location.toLowerCase();
+    const year = Number(e.start.slice(0, 4));
+    if (previous === key) groups[groups.length - 1].first = year;
+    else groups.push({ first: year, last: year, location: e.location });
+    previous = key;
+  }
+  return groups;
 }
 
 function dateValue(row, field) {
@@ -1124,10 +1187,12 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     buildPredicate, sortRows, keywordSearch, keywordTerms, QueryError,
     upcomingDeadline, pastDeadlines, shownDeadline, suggestAcronym,
+    pastEditions, pastLocations,
   };
 } else {
   window.ConferenceSearch = {
     buildPredicate, sortRows, keywordSearch, keywordTerms, QueryError,
     upcomingDeadline, pastDeadlines, shownDeadline, suggestAcronym,
+    pastEditions, pastLocations,
   };
 }

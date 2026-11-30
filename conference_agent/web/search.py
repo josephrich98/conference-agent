@@ -170,6 +170,9 @@ RESULT_COLUMNS = [
     "prior_end_date",
     "upcoming_location",
     "prior_location",
+    # Earlier editions beyond the two slots: one "START | END | LOCATION" line
+    # each, most recent first (see ``database.past_editions``).
+    "edition_history",
     "stable_location",
     "airports",
     "upcoming_cost",
@@ -255,6 +258,9 @@ _TEXT_FIELDS = {
     # Location and cost are per edition: a substring match across both slots,
     # like registration.
     "location": ("upcoming_location", "prior_location"),
+    # The Past locations column: the prior edition's location and the earlier
+    # editions' (the history lines also hold their dates).
+    "past_location": ("prior_location", "edition_history"),
     # Airports near the displayed location, "CODE | Name | N mi" lines (e.g.
     # ``airports:ORD``).
     "airports": ("airports",),
@@ -350,6 +356,7 @@ _FIELD_TYPES = {
     "subcategory": "string",
     "format": "cat: " + ", ".join(CONFERENCE_FORMATS),
     "location": "string",
+    "past_location": "string",
     "airports": "string",
     "size": "cat: " + ", ".join(t.value for t in ConferenceSize),
     "attendance": "int: count, e.g. 5000 or 5k",
@@ -463,6 +470,7 @@ _FIELD_DESCRIPTIONS = {
     "subcategory": "specific field(s) the conference covers; one or more per series",
     "format": "submission types accepted (abstract, paper, poster, oral)",
     "location": "city and country of the upcoming (or most recent) meeting",
+    "past_location": "locations of past editions (the prior edition and earlier ones)",
     "airports": "commercial airports within 100 road miles of the location (code and name), nearest first",
     "size": "bucket from annual attendance: massive 10,000+, large 1,000-9,999, medium 250-999, small under 250; "
     "compare by rank, e.g. size>=large",

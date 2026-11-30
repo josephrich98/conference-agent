@@ -3,7 +3,8 @@
 Subcommands:
   discover  — run the discovery agent and store results (optionally email a summary);
               `discover --guidelines` researches the submission guidelines,
-              `discover --registration` the upcoming registration dates
+              `discover --registration` the upcoming registration dates,
+              `discover --history` the earlier editions
   add       — manually add conferences from flags, a CSV, or JSON (no API);
               `add --update` changes existing ones, `add --fields` prints the
               field vocabulary it accepts
@@ -74,7 +75,7 @@ from conference_agent.web.search import RESULT_COLUMNS, row_to_dict
 class _Field:
     column: str  # table-facing name: --flag / CSV header / JSON key
     field: str  # stored record field
-    kind: str  # "text" | "date" | "int" | "enum" | "bool" | "tags" | "dates" | "extensions" | "past_deadlines"
+    kind: str  # "text" | "date" | "int" | "enum" | "bool" | "tags" | "dates" | "extensions" | "past_deadlines" | "past_editions"
     help: str
     # The allowed values of an "enum" field (blank: the remote options).
     choices: tuple = ()
@@ -325,6 +326,15 @@ _COMPOSITE_FIELDS = (
         "Added to the stored history, which the Past columns list with the "
         "prior edition's deadline",
     ),
+    _Field(
+        "past_editions",
+        "edition_history",
+        "past_editions",
+        "Earlier editions: one entry per edition, each a start date, an end "
+        "date (or '-'), and a location (may be blank). Added to the stored "
+        "history, which the Past conference dates and Past locations columns "
+        "list with the prior edition",
+    ),
 )
 
 # Table-facing column -> stored field, for the scalar fields. The raw stored
@@ -469,6 +479,22 @@ def _build_record(fields: dict) -> dict:
             past += [(kind, d) for d in parse_deadline_history(fields[column])]
     if past:
         record["past_deadlines"] = past
+
+    # Past editions: {start, end, location} objects (json), START END LOCATION
+    # (the repeated flag), or "START | END | LOCATION" entries separated by
+    # ";" or newlines (csv; the exported edition_history column re-imports so).
+    from conference_agent.database import parse_past_editions
+
+    editions = []
+    for key in ("past_editions", "edition_history"):
+        value = fields.get(key)
+        if value in (None, "", []):
+            continue
+        if isinstance(value, list) and value and isinstance(value[0], list):
+            value = [" ".join(v) for v in value]  # the repeated flag
+        editions += parse_past_editions(value)
+    if editions:
+        record["past_editions"] = editions
     return record
 
 
@@ -532,7 +558,7 @@ def _add_maintainer_parsers(sub) -> None:
         "(no new series are added); any --subcategory / --category also narrows "
         "that selection. --airports looks up the Airports column instead of "
         "running the agent, --guidelines researches the Abstract / Paper "
-        "guidelines columns, and --registration the Registration column. Run `discover --options` for the valid values.",
+        "guidelines columns, --registration the Registration column, and --history the past editions (the Past columns). Run `discover --options` for the valid values.",
     )
     p_discover.add_argument(
         "--options",
@@ -628,6 +654,20 @@ def _add_maintainer_parsers(sub) -> None:
         "runs this after each refresh.",
     )
     p_discover.add_argument(
+        "--history",
+        nargs="?",
+        const="due",
+        choices=["due", "all"],
+        help="Instead of surveying, research each series' earlier editions of the "
+        "last 5 years (meeting dates, location, and the abstract / late abstract "
+        "/ paper / decision deadlines) for the Past columns. 'due' (the default) "
+        "covers those never researched and those last researched 365+ days ago, "
+        "at most 15 per run, fewest known past editions first; 'all' covers every "
+        "series, with no cap. --conference-name / --size / --subcategory / "
+        "--category limit the series covered. The scheduled job runs this after "
+        "each refresh.",
+    )
+    p_discover.add_argument(
         "--guidelines",
         nargs="?",
         const="due",
@@ -717,6 +757,15 @@ def _add_maintainer_parsers(sub) -> None:
         help="One deadline extension: TYPE (abstract, late_abstract, or paper), "
         "then the original and extended dates (YYYY-MM-DD). Repeat the flag for "
         "more entries.",
+    )
+    p_add.add_argument(
+        "--past-editions",
+        nargs="+",
+        action="append",
+        metavar="START [END] [LOCATION]",
+        help="One earlier edition: its start date, then optionally its end date "
+        "(YYYY-MM-DD, or '-') and location (e.g. --past-editions 2023-06-01 "
+        "2023-06-04 Chicago, IL). Repeat the flag for more entries.",
     )
     p_add.add_argument(
         "--past-deadlines",
@@ -1115,6 +1164,48 @@ def _discover_registration(args) -> int:
     return 1 if failed else 0
 
 
+def _discover_history(args) -> int:
+    """`discover --history`: research the earlier editions for the Past columns."""
+    from conference_agent.config import HISTORY_BATCH_SIZE, HISTORY_MAX_PER_RUN
+    from conference_agent.database import history_targets, record_history
+    from conference_agent.discover import research_history
+
+    ids = None
+    if args.conference_name or args.size or args.subcategory or args.category:
+        errors: list[str] = []
+        matched = _discover_targets(args, errors)
+        if errors:
+            for message in errors:
+                print(f"Error: {message}", file=sys.stderr)
+            return 1
+        ids = [conf.id for conf in matched]
+    force = args.history == "all"
+    targets = history_targets(db_url=args.db, ids=ids, force=force)
+    if not force and len(targets) > HISTORY_MAX_PER_RUN:
+        print(f"{len(targets) - HISTORY_MAX_PER_RUN} series deferred to the next run.")
+        targets = targets[:HISTORY_MAX_PER_RUN]
+    if not targets:
+        print("No series is due for a past-editions check.")
+        return 0
+    print(f"Researching past editions for {len(targets)} series.")
+    updated = failed = 0
+    for start in range(0, len(targets), HISTORY_BATCH_SIZE):
+        batch = targets[start:start + HISTORY_BATCH_SIZE]
+        print("Researching: " + ", ".join(_label(c) for c in batch), flush=True)
+        try:
+            found = research_history(batch, backend=args.backend, model=args.model)
+        except BackendUnavailableError:
+            raise  # a setup problem fails every batch alike
+        except RuntimeError as exc:
+            # Leave the batch unstamped so the next run retries it.
+            print(f"Error: {exc}", file=sys.stderr)
+            failed += len(batch)
+            continue
+        updated += record_history(found, [c.id for c in batch], db_url=args.db)
+    print(f"Updated the past editions of {updated} series; {failed} failed (retried next run).")
+    return 1 if failed else 0
+
+
 def _cmd_discover(args) -> int:
     import os
 
@@ -1152,6 +1243,8 @@ def _cmd_discover(args) -> int:
 
     if args.registration:
         return _discover_registration(args)
+    if args.history:
+        return _discover_history(args)
 
     conferences: list = []
     written = 0
@@ -1265,6 +1358,7 @@ def _load_add_records(args) -> list[dict]:
         "prior_conference_dates": args.prior_conference_dates,
         "deadline_extensions": args.deadline_extensions,
         "past_deadlines": args.past_deadlines,
+        "past_editions": args.past_editions,
     }
     for spec in _SCALAR_FIELDS:
         fields[spec.column] = getattr(args, spec.column)
@@ -1405,6 +1499,13 @@ def _check_values(records: list[dict], matches: list, errors: list[str]) -> None
                 errors.append(
                     f"'{name}': the {kind.replace('_', ' ')} extension to {extended} is "
                     f"more than {EXTENSION_RETENTION_YEARS} years old (not kept)."
+                )
+
+        for start, end, _loc in record.get("past_editions") or []:
+            if (end or start) > date.today():
+                errors.append(
+                    f"'{name}': the past edition starting {start} has not happened "
+                    "yet (enter it as conference_dates)."
                 )
 
         for kind, when in record.get("past_deadlines") or []:
@@ -1582,9 +1683,11 @@ def _update_existing(records: list[dict], args) -> int:
                     "id": match.id,
                     "deadline_extensions": record.get("deadline_extensions"),
                     "past_deadlines": record.get("past_deadlines"),
+                    "past_editions": record.get("past_editions"),
                 }
                 for record, match in zip(records, matches)
                 if record.get("deadline_extensions") or record.get("past_deadlines")
+                or record.get("past_editions")
             ],
             db_url=args.db,
         )
@@ -1675,6 +1778,9 @@ _NOT_DISPLAYED = {
         "integrated into Past abstract / Past late abstract / Past paper due / Past decision"
         " (most recent first)"
     ),
+    "past_editions": (
+        "integrated into Past conference dates / Past locations (most recent first)"
+    ),
     "prior_registration": "integrated into Registration (shown when no upcoming value)",
     "prior_location": "integrated into Location (shown in orange when no upcoming value)",
     "prior_cost": "integrated into Cost (shown in orange when no upcoming value)",
@@ -1704,6 +1810,11 @@ _KIND_VALUE = {
     "past_deadlines": (
         "TYPE DATE per entry (a repeated flag; ';'-separated in a cell; "
         "{type, date} objects in JSON)"
+    ),
+    "past_editions": (
+        "START [END] [LOCATION] per entry (a repeated flag; 'START | END | "
+        "LOCATION' entries ';'-separated in a cell; {start, end, location} "
+        "objects in JSON)"
     ),
 }
 
@@ -1826,7 +1937,7 @@ def _lookup_values(rows: list[dict], column: str, sort: str) -> list:
             continue
         if column in _LOOKUP_TAG_COLUMNS:
             values.update(t.strip() for t in str(value).split(",") if t.strip())
-        elif column in ("airports", "acceptance_rates") or column.endswith("_deadline_history"):
+        elif column in ("airports", "acceptance_rates", "edition_history") or column.endswith("_deadline_history"):
             values.update(t.strip() for t in str(value).split("\n") if t.strip())
         elif isinstance(value, bool):  # archival, stable_location: yes / no
             values.add("yes" if value else "no")

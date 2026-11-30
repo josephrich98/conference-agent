@@ -1316,3 +1316,142 @@ def research_registration(
         )
         for target, item in _pair_targets(parsed.conferences, targets)
     }
+
+
+# --- Past editions ------------------------------------------------------------
+
+_HISTORY_FORMAT = """\
+For each EARLIER edition held since {since} (not the recorded editions listed \
+with the conference, and not an edition that has not happened yet), report:
+- start_date / end_date: the meeting's first and last day.
+- location: the city and country (for the United States or Canada, the city \
+and state or province), with the venue first when published, as "Venue, City, \
+Country".
+- abstract_deadline: that edition's main (earliest) abstract deadline.
+- late_abstract_deadline: a later poster-only or late-breaking abstract \
+deadline of the same edition, if one was published.
+- paper_deadline: its full-paper submission deadline.
+- decision_date: its main-round acceptance notification date.
+
+Write every date as YYYY-MM-DD. Use "" for anything the sources do not state \
+-- do not guess, and do not copy one edition's dates to another. A series \
+held every other year has fewer editions; a year with no meeting is left out."""
+
+_HISTORY_SYSTEM = """\
+You are a research assistant that records the past editions of academic and \
+professional conferences. Use web search to find each earlier edition's \
+dates, location, and submission deadlines: the series' archive or past-meetings \
+page, each year's own site or call for papers (often <acronym><year>.org or a \
+year path on the society site), proceedings front matter, and archived \
+announcements. Search thoroughly, one year at a time if needed (e.g. \
+"<acronym> 2023 call for papers", "<acronym> 2022 important dates").
+
+""" + _HISTORY_FORMAT + """
+
+State only what a source says. Report every conference under its full name \
+exactly as listed, one conference at a time."""
+
+_HISTORY_PROMPT = """\
+Find the earlier editions of ONLY these conferences (today is {today}):
+{targets}"""
+
+_HISTORY_EXTRACT_SYSTEM = """\
+Convert the research notes into one record per conference: its full name \
+exactly as the notes give it, and each earlier edition the notes describe. \
+Keep what the notes state and nothing else; do not invent values. \
+""" + _HISTORY_FORMAT
+
+
+class _ExtractedPastEdition(BaseModel):
+    start_date: str = Field(description="First day of the meeting (YYYY-MM-DD)")
+    end_date: str = Field(default="", description="Last day of the meeting, or ''")
+    location: str = Field(default="", description="Venue, City, Country; or ''")
+    abstract_deadline: str = Field(default="", description="Main abstract deadline, or ''")
+    late_abstract_deadline: str = Field(default="", description="Late / poster abstract deadline, or ''")
+    paper_deadline: str = Field(default="", description="Full-paper deadline, or ''")
+    decision_date: str = Field(default="", description="Acceptance notification date, or ''")
+
+
+class _ExtractedHistory(BaseModel):
+    name: str
+    acronym: str = ""
+    editions: List[_ExtractedPastEdition] = Field(default_factory=list)
+
+
+class _ExtractedHistoryList(BaseModel):
+    conferences: List[_ExtractedHistory]
+
+
+def _describe_history_target(conf: Conference) -> str:
+    """One entry per target: identity, link, and the editions already recorded."""
+    link = f" -- {conf.url}" if conf.url else ""
+    recorded = []
+    for edition in ("prior", "upcoming"):
+        start = getattr(conf, f"{edition}_start_date")
+        if start:
+            where = getattr(conf, f"{edition}_location")
+            recorded.append(f"{start.isoformat()}" + (f" in {where}" if where else ""))
+    known = "; ".join(recorded) or "none"
+    return f"- {conf.acronym} -- {conf.name}{link}\n  recorded editions (skip): {known}"
+
+
+def _iso_or_none(value: str) -> Optional[str]:
+    text = (value or "").strip()
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def research_history(
+    targets: Iterable[Conference],
+    backend: str = DEFAULT_BACKEND,
+    model: Optional[str] = None,
+    max_tokens: int = 16000,
+    today: Optional[date] = None,
+    years: Optional[int] = None,
+) -> dict:
+    """Research the earlier editions of ``targets``.
+
+    Two phases like :func:`research_registration`. Returns ``{target id: [edition
+    dict]}`` for the targets the research matched, each dict holding ``start``,
+    ``end``, ``location``, and the ``abstract`` / ``late_abstract`` / ``paper`` /
+    ``decision`` deadlines (ISO dates or None), the shape
+    :func:`database.record_history` stores.
+    """
+    from conference_agent.config import HISTORY_YEARS
+
+    targets = list(targets)
+    if not targets:
+        return {}
+    today = today or date.today()
+    since = str(today.year - (years or HISTORY_YEARS))
+    prompt = _HISTORY_PROMPT.format(
+        today=today.isoformat(),
+        targets="\n".join(_describe_history_target(t) for t in targets),
+    )
+    parsed = _research_and_extract(
+        _HISTORY_SYSTEM.format(since=since), prompt,
+        _HISTORY_EXTRACT_SYSTEM.format(since=since),
+        _ExtractedHistoryList, backend, model, max_tokens,
+    )
+    if not parsed:
+        return {}
+    out: dict = {}
+    for target, item in _pair_targets(parsed.conferences, targets):
+        editions = []
+        for e in item.editions:
+            start = _iso_or_none(e.start_date)
+            if start is None:
+                continue
+            editions.append({
+                "start": start,
+                "end": _iso_or_none(e.end_date),
+                "location": e.location.strip() or None,
+                "abstract": _iso_or_none(e.abstract_deadline),
+                "late_abstract": _iso_or_none(e.late_abstract_deadline),
+                "paper": _iso_or_none(e.paper_deadline),
+                "decision": _iso_or_none(e.decision_date),
+            })
+        out[target.id] = editions
+    return out

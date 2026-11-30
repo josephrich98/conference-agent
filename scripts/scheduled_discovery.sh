@@ -17,7 +17,9 @@
 # researched, empty and 14+ days old, or 120+ days old; at most 15 per run),
 # and the upcoming registration dates likewise (`conference-agent discover
 # --registration`: never researched, incomplete and 14+ days old, or 45+ days
-# old; at most 15 per run).
+# old; at most 15 per run), and the earlier editions for the Past columns
+# (`conference-agent discover --history`: never researched or 365+ days old;
+# at most 15 per run, fewest known past editions first).
 #
 # If the run changes what the site shows, it redeploys the static site
 # (scripts/deploy_static.sh). The comparison is on the exported site data, not
@@ -109,6 +111,12 @@ run() {
   echo ""
   conference-agent discover --registration --backend claude-code --model sonnet ||
     { echo "ERROR: registration research failed"; status=1; }
+
+  # Earlier editions (dates, locations, deadlines) for the Past columns, for
+  # series that are due. A failed batch is retried next run.
+  echo ""
+  conference-agent discover --history --backend claude-code --model sonnet ||
+    { echo "ERROR: past-editions research failed"; status=1; }
 
   # Deploy even after a partial failure: batches that succeeded are kept.
   after="$(site_hash)" || return 1

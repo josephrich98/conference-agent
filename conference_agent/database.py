@@ -180,6 +180,15 @@ class ConferenceRow(Base):
     late_abstract_deadline_history: Mapped[Optional[str]] = mapped_column(Text)
     paper_deadline_history: Mapped[Optional[str]] = mapped_column(Text)
     decision_deadline_history: Mapped[Optional[str]] = mapped_column(Text)
+    # Earlier editions beyond the two edition slots: one
+    # "START | END | LOCATION" line each (ISO dates; END and LOCATION may be
+    # blank), most recent first, one line per edition. Archived by
+    # ``_archive_deadlines`` when an edition leaves the slots, added by hand
+    # (``add``'s ``past_editions``), and filled by the history pass
+    # (``discover --history``). The table's Past conference dates and Past
+    # locations columns are this history plus the prior edition plus an
+    # upcoming one that has ended (``past_editions``). NULL when none.
+    edition_history: Mapped[Optional[str]] = mapped_column(Text)
     # Published acceptance statistics, one "YEAR | ACCEPTED/SUBMITTED | SOURCE"
     # (or "YEAR | RATE% | SOURCE") line per year, most recent first (see
     # ``models.parse_acceptance_rates``). ``acceptance_rate`` is the most recent
@@ -208,6 +217,8 @@ class ConferenceRow(Base):
     guidelines_checked: Mapped[Optional[Date]] = mapped_column(Date)
     # Likewise for the registration pass (``discover --registration``).
     registration_checked: Mapped[Optional[Date]] = mapped_column(Date)
+    # Likewise for the past-editions pass (``discover --history``).
+    history_checked: Mapped[Optional[Date]] = mapped_column(Date)
 
     # Bookkeeping for the per-conference auto-check policy (``refresh`` module):
     # the date discovery last covered this row. ``None`` means never checked,
@@ -537,7 +548,9 @@ def _history_snapshot(row: "ConferenceRow") -> dict:
     return {
         f"{edition}_{field}": getattr(row, f"{edition}_{field}")
         for edition in ("prior", "upcoming")
-        for field in (*(f"{k}_deadline" for k in HISTORY_KINDS), "start_date")
+        for field in (
+            *(f"{k}_deadline" for k in HISTORY_KINDS), "start_date", "end_date", "location",
+        )
     }
 
 
@@ -553,10 +566,15 @@ def _archive_deadlines(
     unknown, a same-kind deadline within that many days of it). A date that
     left while its edition stayed was a correction, so it is dropped. Returns
     whether any history column changed.
+
+    The editions themselves are kept the same way in ``edition_history``: an
+    edition held before the write whose meeting has started, and that no slot
+    holds any more (no slot starts within ``NEW_EDITION_GAP_DAYS`` of it), is
+    added with its dates and location.
     """
     today = today or date.today()
     gap = NEW_EDITION_GAP_DAYS
-    changed = False
+    changed = _archive_editions(row, before, today)
     for kind in HISTORY_KINDS:
         column = f"{kind}_deadline_history"
         current = {
@@ -646,6 +664,208 @@ def _add_past_deadlines(row: "ConferenceRow", entries) -> bool:
             setattr(row, column, value)
             changed = True
     return changed
+
+
+# --- Past editions ---------------------------------------------------------
+
+# Two editions whose start dates are closer than this are the same edition.
+SAME_EDITION_DAYS = 60
+
+
+def _clean_location(value) -> Optional[str]:
+    text = " ".join(str(value or "").replace("|", "/").split())
+    return text or None
+
+
+def parse_edition_history(value) -> List[tuple]:
+    """The editions of a stored history value (or a list), most recent first.
+
+    Each entry is ``(start, end, location)``; ``end`` and ``location`` may be
+    None. ``value`` is the stored text (one ``START | END | LOCATION`` line
+    each; ``;`` also separates entries), or a list of such tuples, of
+    ``{"start", "end", "location"}`` objects (``start_date`` / ``end_date``
+    accepted), or of lines. Editions starting within ``SAME_EDITION_DAYS`` of
+    an earlier-listed one are the same edition: the earlier-listed entry wins,
+    and its blanks are filled from the later one. Unreadable entries are skipped.
+    """
+    if value in (None, "", []):
+        return []
+    items = re.split(r"[;\n]", value) if isinstance(value, str) else list(value)
+    merged: list = []
+    for item in items:
+        try:
+            entry = _edition_entry(item)
+        except ValueError:
+            continue
+        if entry is None:
+            continue
+        start, end, location = entry
+        for i, (s, e, loc) in enumerate(merged):
+            if abs((s - start).days) < SAME_EDITION_DAYS:
+                merged[i] = (s, e or (end if s == start else None), loc or location)
+                break
+        else:
+            merged.append(entry)
+    return sorted(merged, key=lambda t: t[0], reverse=True)
+
+
+def _edition_entry(item) -> "tuple | None":
+    """One entered edition as ``(start, end, location)``; ValueError when unreadable."""
+    if isinstance(item, dict):
+        parts = [
+            item.get("start") or item.get("start_date"),
+            item.get("end") or item.get("end_date"),
+            item.get("location"),
+        ]
+    elif isinstance(item, str):
+        if not item.strip():
+            return None
+        parts = [p.strip() for p in item.split("|")]
+        if len(parts) == 1:
+            # "START [END] [LOCATION ...]" (the repeated flag, joined).
+            words = item.split()
+            parts = [words[0] if words else ""]
+            rest = words[1:]
+            if rest and re.fullmatch(r"\d{4}-\d{2}-\d{2}|-", rest[0]):
+                parts.append(rest.pop(0))
+            else:
+                parts.append("")
+            parts.append(" ".join(rest))
+    else:
+        parts = list(item)
+    parts = (parts + [None, None])[:3]
+    start = _coerce_date(parts[0] or None)
+    if start is None:
+        raise ValueError(f"past edition {item!r}: give a start date (YYYY-MM-DD).")
+    end = None if parts[1] in (None, "", "-") else _coerce_date(parts[1])
+    if end is not None and end < start:
+        raise ValueError(f"past edition {item!r}: the end date is before the start date.")
+    return start, end, _clean_location(parts[2])
+
+
+def parse_past_editions(value) -> List[tuple]:
+    """Parse entered past editions (see :func:`parse_edition_history`), strictly.
+
+    Raises ``ValueError`` on an unreadable entry instead of skipping it.
+    """
+    if value in (None, "", []):
+        return []
+    items = re.split(r"[;\n]", value) if isinstance(value, str) else value
+    if isinstance(items, dict):
+        items = [items]
+    for item in items:
+        _edition_entry(item)
+    return parse_edition_history(list(items))
+
+
+def format_edition_history(entries) -> Optional[str]:
+    """Stored form of a set of editions: one line each, most recent first."""
+    lines = []
+    for s, e, loc in parse_edition_history(entries):
+        line = s.isoformat()
+        if e or loc:
+            line += f" | {e.isoformat()}" if e else " |"
+        if loc:
+            line += f" | {loc}"
+        lines.append(line)
+    return "\n".join(lines) or None
+
+
+def _edition_ended(start, end, today: date) -> bool:
+    return (end or start) < today
+
+
+def past_editions(row, today: Optional[date] = None) -> List[tuple]:
+    """Every known past edition as ``(start, end, location)``, most recent first.
+
+    The stored history, the prior edition, and the upcoming edition once it has
+    ended. The slots take precedence over a history entry for the same edition.
+    ``row`` is an ORM row or a serialized row dict.
+    """
+    today = today or date.today()
+    entries = []
+    for edition in ("upcoming", "prior"):
+        start = _value(row, f"{edition}_start_date")
+        if start is None:
+            continue
+        end = _value(row, f"{edition}_end_date")
+        if edition == "upcoming" and not _edition_ended(start, end, today):
+            continue
+        entries.append((start, end, _clean_location(_value(row, f"{edition}_location"))))
+    entries += parse_edition_history(_value(row, "edition_history"))
+    return parse_edition_history(entries)
+
+
+def past_locations(row, today: Optional[date] = None) -> List[tuple]:
+    """The past editions' locations as ``(first_year, last_year, location)``, newest first.
+
+    Consecutive editions held in the same place (case and spacing ignored)
+    are one entry, so "2021-2023: Chicago" covers the editions of 2021 through
+    2023. An edition with no recorded location ends a run and is left out.
+    """
+    groups: list = []
+    previous = None
+    for start, _end, location in past_editions(row, today):
+        if not location:
+            previous = None
+            continue
+        key = location.casefold()
+        if previous == key:
+            last, _first, loc = groups[-1]
+            groups[-1] = (last, start.year, loc)
+        else:
+            groups.append((start.year, start.year, location))
+        previous = key
+    return [(first, last, loc) for last, first, loc in groups]
+
+
+def _add_past_editions(row: "ConferenceRow", entries) -> bool:
+    """Add entered editions to the row's history (stored entries win on overlap).
+
+    An edition held by a slot (within ``SAME_EDITION_DAYS`` of its start) is
+    not added, since the slot already shows it.
+    """
+    slots = [
+        getattr(row, f"{edition}_start_date")
+        for edition in ("prior", "upcoming")
+        if getattr(row, f"{edition}_start_date")
+    ]
+    new = [
+        e for e in parse_past_editions(entries)
+        if not any(abs((s - e[0]).days) < SAME_EDITION_DAYS for s in slots)
+    ]
+    if not new:
+        return False
+    value = format_edition_history([*parse_edition_history(row.edition_history), *new])
+    if value == row.edition_history:
+        return False
+    row.edition_history = value
+    return True
+
+
+def _archive_editions(row: "ConferenceRow", before: dict, today: date) -> bool:
+    """Add the editions a write moved out of the slots to ``edition_history``."""
+    archived = []
+    for edition in ("prior", "upcoming"):
+        start = before.get(f"{edition}_start_date")
+        if start is None or start >= today:
+            continue
+        if any(
+            (s := getattr(row, f"{slot}_start_date")) is not None
+            and abs((s - start).days) <= NEW_EDITION_GAP_DAYS
+            for slot in ("prior", "upcoming")
+        ):
+            continue
+        archived.append(
+            (start, before.get(f"{edition}_end_date"), _clean_location(before.get(f"{edition}_location")))
+        )
+    if not archived:
+        return False
+    value = format_edition_history([*parse_edition_history(row.edition_history), *archived])
+    if value == row.edition_history:
+        return False
+    row.edition_history = value
+    return True
 
 
 # --- Airports --------------------------------------------------------------
@@ -1389,6 +1609,10 @@ def merge_records(
                     row, [(kind, d) for d in parse_deadline_history(record[column])]
                 ):
                     changed = True
+            # Past editions entered by hand, or the exported history column.
+            for key in ("past_editions", "edition_history"):
+                if record.get(key) not in (None, "", []) and _add_past_editions(row, record[key]):
+                    changed = True
             for field in _MERGEABLE_TEXT_FIELDS:
                 if field == "name":
                     continue  # the index; set on insert above, never merged
@@ -2108,6 +2332,97 @@ def record_registration(
                 row.upcoming_registration = value
                 changed += 1
             row.registration_checked = today
+        session.commit()
+    return changed
+
+
+def history_targets(
+    db_url: str = DEFAULT_DATABASE_URL,
+    today: Optional[date] = None,
+    ids: "Optional[Iterable[str]]" = None,
+    force: bool = False,
+) -> List[Conference]:
+    """Series whose earlier editions are due for research, fewest known first.
+
+    A series is due when it was never researched, or when it was last
+    researched at least ``HISTORY_RECHECK_DAYS`` ago (each year adds an
+    edition, and a roll archives it, so a recheck mainly fills gaps). Retired
+    series are skipped. ``force`` makes every series due; ``ids`` narrows the
+    selection. Series with the fewest known past editions come first, so a
+    capped run fills the emptiest Past columns first.
+    """
+    from conference_agent.config import HISTORY_RECHECK_DAYS
+    from conference_agent.refresh import is_retired
+
+    today = today or date.today()
+    wanted = set(ids) if ids is not None else None
+    engine = get_engine(db_url)
+    due: list = []
+    with Session(engine) as session:
+        for row in session.query(ConferenceRow).all():
+            if wanted is not None and row.id not in wanted:
+                continue
+            conf = _row_to_model(row)
+            if wanted is None and is_retired(row, today):
+                continue
+            checked = row.history_checked
+            if force or checked is None or (today - checked).days >= HISTORY_RECHECK_DAYS:
+                due.append((len(past_editions(row, today)), row.name, conf))
+    return [conf for _, _, conf in sorted(due, key=lambda t: (t[0], t[1]))]
+
+
+def record_history(
+    found: "dict[str, list]",
+    researched: Iterable[str],
+    db_url: str = DEFAULT_DATABASE_URL,
+    today: Optional[date] = None,
+) -> int:
+    """Store researched earlier editions and stamp ``history_checked``.
+
+    ``found`` maps a row id to a list of edition dicts: ``start``, ``end``,
+    ``location``, and the ``abstract`` / ``late_abstract`` / ``paper`` /
+    ``decision`` deadlines (ISO dates or None). Only editions that have ended
+    are kept, and an edition held by a slot (prior or upcoming) is skipped,
+    since the slot is authoritative; the rest are added to ``edition_history``
+    and their deadlines to the per-kind deadline history (stored entries win
+    on overlap). Every id in ``researched`` is stamped, found or not. Returns
+    the number of rows whose history changed.
+    """
+    today = today or date.today()
+    engine = get_engine(db_url)
+    changed = 0
+    with Session(engine) as session:
+        for row_id in researched:
+            row = resolve_row(session, row_id)
+            if row is None:
+                continue
+            slots = [
+                s for s in (row.prior_start_date, row.upcoming_start_date) if s is not None
+            ]
+            editions, deadlines = [], []
+            for item in found.get(row_id) or []:
+                try:
+                    entry = _edition_entry(item)
+                except ValueError:
+                    continue
+                if entry is None or not _edition_ended(entry[0], entry[1], today):
+                    continue
+                if any(abs((s - entry[0]).days) <= NEW_EDITION_GAP_DAYS for s in slots):
+                    continue
+                editions.append(entry)
+                for kind in HISTORY_KINDS:
+                    try:
+                        when = _coerce_date(item.get(kind) or None)
+                    except ValueError:
+                        continue
+                    # A deadline belongs before its meeting (a decision may be
+                    # within a few weeks of it at most).
+                    if when is not None and when < today and when <= entry[0]:
+                        deadlines.append((kind, when))
+            updated = _add_past_editions(row, editions)
+            updated = _add_past_deadlines(row, deadlines) or updated
+            changed += updated
+            row.history_checked = today
         session.commit()
     return changed
 
