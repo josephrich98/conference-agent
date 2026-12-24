@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Vercel Functions for conference update emails (copied into dist/ by scripts/build_static.py).",
   "dependencies": {
-    "@vercel/blob": "2.9.0",
+    "@vercel/blob": "3.0.1",
     "nodemailer": "10.6.0"
   },
   "overrides": {
